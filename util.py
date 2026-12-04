@@ -42,6 +42,7 @@ class Model_Data: # used for both SMS and MDL files since they have similar form
         self.uvs = []
         self.vertices = []
         self.triangles = []
+        self.triangle_references = []
         self.triangle_material_ids = []
         self.materials = []
         self.textures = []
@@ -78,43 +79,41 @@ class Reader:
         self.file_position = 0
         self.txt_data = p_input
         self.mdl_data = Model_Data()
-        self.show_logs = True
-        
-    def read_num(self, p_type = UINT32):
-        output = []
-        for i in range(p_type["size"]):
-            output.append(self.txt_data[self.file_position + i])
-        
-        self.file_position += p_type["size"]
-        output = struct.unpack(p_type["format"], bytes(output))[0]
+        self.show_logs = False
+
+    def _advance(self, size):
+        start = self.file_position
+        end = start + size
+        if not 0 <= start <= end <= len(self.txt_data):
+            raise ValueError(f"Unexpected end of file at byte {start} (need {size} bytes).")
+        self.file_position = end
+        return start
+
+    def read_num(self, p_type=UINT32):
+        start = self._advance(p_type["size"])
+        output = struct.unpack_from(p_type["format"], self.txt_data, start)[0]
         if self.show_logs:
             print("Read " + str(p_type["size"]) + " bytes: " + str(output))
         return output
-        
-    def read_str(self, p_delim = '\0'):
-        output = ""
-        current_char = None
-        while current_char != p_delim:
-            current_char = bytes([self.txt_data[self.file_position]]).decode("utf-8")
-            output += current_char
-            self.file_position += 1
+
+    def read_str(self, p_delim='\0'):
+        delimiter = p_delim.encode("utf-8")
+        start = self.file_position
+        end = self.txt_data.find(delimiter, start)
+        if end == -1:
+            raise ValueError(f"Unterminated string at byte {start}.")
+        output = self.read_block(end + len(delimiter) - start)
         if self.show_logs:
             print("Read string:", output)
         return output
-        
+
     def read_block(self, p_len):
-        output = ""
-        current_char = None
-        for i in range(p_len):
-            current_char = bytes([self.txt_data[self.file_position]]).decode("utf-8")
-            output += current_char
-            self.file_position += 1
-        print("Read block: " + output + "(len", len(output), ")")
-        return output
+        start = self._advance(p_len)
+        return self.txt_data[start:self.file_position].decode("utf-8")
 
 class Writer:
     def __init__(self, p_context):
-        self.txt_data = [] #bytes([])
+        self.txt_data = bytearray()
         self.pos = 0 #position in txt_data in bytes
         self.context = p_context
         self.mdl_data = Model_Data()
@@ -123,7 +122,7 @@ class Writer:
         return len(self.txt_data)
     
     def extend(self, p_len):
-        self.txt_data += [0 for i in range(p_len)]
+        self.txt_data.extend(bytes(p_len))
     
     def seek(self, p_pos):
         if p_pos > self.FILE_END():
@@ -134,20 +133,13 @@ class Writer:
         self.txt_data[self.pos:self.pos+(len(p_content))] = p_content
         self.pos += len(p_content)
     
-    def write_num(self, p_input, p_type = UINT32):
-        print("Writing ", p_input)
-        output = struct.pack(p_type["format"], p_input)
-        #if self.pos == self.FILE_END():
-        #    self.extend(len(output))
-        self.write(output)
-        print("Wrote " + str(p_type["size"]) + " bytes: " + str(list(output)))
-    
-    def write_str(self, p_input, term = True):
+    def write_num(self, p_input, p_type=UINT32):
+        self.write(struct.pack(p_type["format"], p_input))
+
+    def write_str(self, p_input, term=True):
         if term:
             p_input += '\0'
-        output = p_input.encode("utf-8")
-        self.write(list(output))
-        print("Wrote string: " + str(output) + " of length", len(output))
+        self.write(p_input.encode("utf-8"))
         
 def clamp(p_num, p_min=-1.0, p_max=1.0):
     if p_num <= p_min:
@@ -157,15 +149,15 @@ def clamp(p_num, p_min=-1.0, p_max=1.0):
     return p_num
 
 def compress_normal(p_x, p_y, p_z):
-    multiplier = (3.14159 / 255.0) * 2.0
-    alpha = math.acos(p_y)
-    AU = math.floor(alpha / multiplier)
-    beta = math.acos(clamp(p_x / math.sin(alpha)))
-    AV = math.floor(beta / multiplier)
+    multiplier = math.tau / 255.0
+    alpha = math.acos(clamp(p_y))
+    beta = math.atan2(p_z, p_x)
+    AU = min(round(alpha / multiplier), 127)
+    AV = min(round(beta / multiplier), 127)
     return AU, AV
 
 def decompress_normal(AU, AV):
-    multiplier = (3.14159 / 255.0) * 2.0 # convert from 0-255 to radians
+    multiplier = math.tau / 255.0
     alpha = AU * multiplier
     beta = AV * multiplier
     x = math.cos(beta) * math.sin(alpha)

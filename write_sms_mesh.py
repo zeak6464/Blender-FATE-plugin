@@ -1,5 +1,7 @@
-from .util import *
 import mathutils
+
+from .util import BYTE, FLOAT, SINT16, SINT32, UINT32, compress_normal
+from .write_material import prepare_material_textures
 
 
 def _expand_matrix(values):
@@ -35,12 +37,41 @@ def _get_sms_bone_world_matrix(bone, cache):
     return matrix
 
 
+def _prepare_sms_geometry(data, material_ids):
+    mesh = data.active_mesh
+    uv_layer = mesh.uv_layers.active.data
+    data.vertices = list(mesh.vertices)
+    data.uvs = [None] * len(data.vertices)
+    export_indices = {}
+
+    for polygon in mesh.polygons:
+        triangle = []
+        for loop_index, vertex_index in zip(polygon.loop_indices, polygon.vertices):
+            uv = tuple(uv_layer[loop_index].uv)
+            key = (vertex_index, uv)
+            export_index = export_indices.get(key)
+            if export_index is None:
+                if data.uvs[vertex_index] is None:
+                    export_index = vertex_index
+                    data.uvs[vertex_index] = uv
+                else:
+                    export_index = len(data.vertices)
+                    data.vertices.append(mesh.vertices[vertex_index])
+                    data.uvs.append(uv)
+                export_indices[key] = export_index
+            triangle.append(export_index)
+        data.triangles.append(tuple(triangle))
+        data.triangle_material_ids.append(material_ids.get(polygon.material_index, 0))
+
+
 def _prepare_sms_export_data(wtr):
     active_object = wtr.context.active_object
     if active_object is None or active_object.type != "MESH":
         raise ValueError("Select a mesh object before exporting SMS.")
+    if active_object.mode != "OBJECT":
+        raise ValueError("Switch to Object Mode before exporting SMS.")
 
-    active_mesh = active_object.to_mesh(preserve_all_data_layers=True)
+    active_mesh = active_object.data
     if active_mesh.uv_layers.active is None:
         raise ValueError("SMS export requires an active UV map.")
 
@@ -49,40 +80,26 @@ def _prepare_sms_export_data(wtr):
 
     armature_obj = active_object.find_armature()
     if armature_obj is None:
-        raise ValueError("SMS export requires the mesh to be parented to an armature.")
+        raise ValueError("SMS export requires an armature parent or modifier on the mesh.")
 
     wtr.mdl_data.active_object = active_object
     wtr.mdl_data.active_mesh = active_mesh
     wtr.mdl_data.armature_object = armature_obj
     wtr.mdl_data.model_scale = float(armature_obj.data.get("fate_model_scale", 1.0))
-    wtr.mdl_data.vertices = list(active_mesh.vertices)
-    wtr.mdl_data.triangles = list(active_mesh.polygons)
-    wtr.mdl_data.materials = []
-    wtr.mdl_data.textures = []
 
-    seen_materials = set()
-    for slot in active_object.material_slots.values():
+    slot_material_ids = {}
+    material_ids = {}
+    for slot_index, slot in enumerate(active_object.material_slots):
         material = slot.material
-        if material is None or material.name in seen_materials:
+        if material is None:
             continue
-        seen_materials.add(material.name)
-        wtr.mdl_data.materials.append(material)
+        if material not in material_ids:
+            material_ids[material] = len(wtr.mdl_data.materials)
+            wtr.mdl_data.materials.append(material)
+        slot_material_ids[slot_index] = material_ids[material]
 
-    seen_textures = set()
-    for material in wtr.mdl_data.materials:
-        if material.node_tree is None:
-            continue
-        for node in material.node_tree.nodes.values():
-            if node.bl_idname != "ShaderNodeTexImage":
-                continue
-            image_name = ""
-            if getattr(node, "image", None) is not None:
-                image_name = node.image.name
-            texture_key = (material.name, image_name, node.name)
-            if texture_key in seen_textures:
-                continue
-            seen_textures.add(texture_key)
-            wtr.mdl_data.textures.append(node)
+    prepare_material_textures(wtr)
+    _prepare_sms_geometry(wtr.mdl_data, slot_material_ids)
 
 
 def write_basic_info(wtr):
@@ -106,10 +123,10 @@ def write_mesh_section(wtr):
         mesh_offset = len(wtr.txt_data)
         mesh_object = wtr.mdl_data.active_mesh
         mesh_owner = wtr.mdl_data.active_object
-        vertices = list(mesh_object.vertices)
-        faces = list(mesh_object.polygons)
-        mesh_name = mesh_object.name.ljust(68, '\0')
-        wtr.write_str(mesh_name, False)
+        vertices = wtr.mdl_data.vertices
+        faces = wtr.mdl_data.triangles
+        mesh_name = mesh_object.name.encode("utf-8")[:67].decode("utf-8", errors="ignore")
+        wtr.write(mesh_name.encode("utf-8").ljust(68, b"\0"))
         wtr.write_num(len(wtr.mdl_data.textures), UINT32)
         wtr.write_num(len(vertices), UINT32)
         wtr.write_num(len(faces), UINT32) #triangle count
@@ -125,32 +142,21 @@ def write_mesh_section(wtr):
         
         #start triangle list
         header_tri_start = len(wtr.txt_data)
-        for j in faces:
-            wtr.write_num(j.vertices[0])
-            wtr.write_num(j.vertices[1])
-            wtr.write_num(j.vertices[2])
-            wtr.write_num(j.material_index, SINT32)
+        for triangle, material_id in zip(faces, wtr.mdl_data.triangle_material_ids):
+            for vertex_index in triangle:
+                wtr.write_num(vertex_index)
+            wtr.write_num(material_id, UINT32)
         
         #start uv list
         header_uv_start = len(wtr.txt_data)
         
-        uv_loops = mesh_object.uv_layers.active.data.values()
-        mesh_loops = mesh_object.loops
-        uvs = {}
-        for loop_index in range(len(uv_loops)):
-            j = uv_loops[loop_index]
-            vert_index = mesh_loops[loop_index].vertex_index
-            if vert_index not in uvs:
-                uvs[vert_index] = j.uv
-        for vertex in vertices:
-            uv = uvs.get(vertex.index, (0.0, 0.0))
-            wtr.write_num(uv[0], FLOAT)
-            wtr.write_num(1.0 - uv[1], FLOAT)
+        for uv in wtr.mdl_data.uvs:
+            u, v = uv or (0.0, 0.0)
+            wtr.write_num(u, FLOAT)
+            wtr.write_num(1.0 - v, FLOAT)
         
         #start vertex list
         header_vert_start = len(wtr.txt_data)
-        
-        real_verts = mesh_object.vertices.values()
         
         armature_object = wtr.mdl_data.armature_object
         armature = armature_object.data
@@ -166,8 +172,7 @@ def write_mesh_section(wtr):
         for j in vertex_groups:
             if j.name in bone_indices:
                 group_bones[j.index] = j.name
-        for j in vertices:
-            vert = real_verts[j.index]
+        for vert in vertices:
             vert_position = mesh_to_armature @ vert.co
             groups = []
             for k in vert.groups:

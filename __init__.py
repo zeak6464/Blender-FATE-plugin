@@ -1,38 +1,26 @@
 import bpy
-from .util import *
-from .read_material import *
-from .write_material import *
-from .read_mesh import *
-from .write_mesh import *
-from .read_sms_mesh import *
-from .write_sms_mesh import *
-from . import read_sma
-from . import evaluate_sma
-from . import write_sma
-import bmesh
+from . import evaluate_sma, read_material, read_mesh, read_sma, read_sms_mesh
+from . import util, write_material, write_mesh, write_sma, write_sms_mesh
 import os
-import io
-from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
 
 from bpy_extras.io_utils import ImportHelper
 from bpy_extras.io_utils import ExportHelper
-from bpy_extras.object_utils import AddObjectHelper
-from bpy.props import StringProperty, BoolProperty, EnumProperty, FloatProperty
+from bpy.props import StringProperty, EnumProperty, FloatProperty
 from bpy.types import Operator
 import mathutils
 from bpy_extras import object_utils
-import math
 
 bl_info = {
-    "name": "FATE .mdl importer [2026-04-04-sync1]",
-    "description": "Import and export FATE .mdl files (2026-04-04-sync1)",
+    "name": "FATE Model and Animation Tools",
+    "description": "Import and export FATE models and animations",
     "author": "ElectricVersion",
-    "blender": (2, 80, 0),
-    "version": (0, 0, 2),
+    "blender": (2, 90, 0),
+    "version": (0, 1, 0),
     "category": "Import-Export"
 }
 
-ADDON_BUILD_TAG = "2026-04-04-sync1"
+ADDON_BUILD_TAG = ".".join(map(str, bl_info["version"]))
 BIND_MISMATCH_BAKE_THRESHOLD = 1.0
 
 def register():
@@ -136,12 +124,12 @@ def _strip_nul(value):
     return str(value).rstrip("\0")
 
 
-def _resolve_sms_texture_path(source_path, texture_name):
-    cleaned_name = _strip_nul(texture_name).strip()
+def _resolve_texture_path(source_path, texture_name):
+    cleaned_name = _strip_nul(texture_name).strip().replace("\\", os.sep)
     if not cleaned_name:
         return None
 
-    if os.path.isabs(cleaned_name) and os.path.exists(cleaned_name):
+    if os.path.isabs(cleaned_name) and os.path.isfile(cleaned_name):
         return cleaned_name
 
     search_roots = [
@@ -150,35 +138,40 @@ def _resolve_sms_texture_path(source_path, texture_name):
     ]
     for root in search_roots:
         candidate = os.path.normpath(os.path.join(root, cleaned_name))
-        if os.path.exists(candidate):
+        if os.path.isfile(candidate):
             return candidate
     return os.path.normpath(os.path.join(os.path.dirname(source_path), cleaned_name))
 
 
-def _load_or_stub_sms_image(texture_path):
+def _load_or_stub_image(texture_path):
     if texture_path is None:
         return None
 
     image_name = os.path.basename(texture_path)
-    if os.path.exists(texture_path):
-        return bpy.data.images.load(texture_path, check_existing=True)
+    if os.path.isfile(texture_path):
+        try:
+            return bpy.data.images.load(texture_path, check_existing=True)
+        except RuntimeError:
+            pass
 
     image = bpy.data.images.get(image_name)
-    if image is None:
+    if image is None or image.filepath != texture_path:
         image = bpy.data.images.new(image_name, 1, 1)
     image.filepath = texture_path
     return image
 
 
-def _build_sms_materials(mesh, filepath, mdl_data):
+def _build_model_materials(mesh, filepath, mdl_data):
     material_slot_lookup = {}
     ordered_material_ids = sorted(mdl_data.material_defs.keys())
     for material_id in ordered_material_ids:
         material_info = mdl_data.material_defs[material_id]
         material_name = _strip_nul(material_info.get("name", f"material_{material_id}"))
         material = bpy.data.materials.new(material_name or f"material_{material_id}")
-        material.use_nodes = True
+        if not material.use_nodes:
+            material.use_nodes = True
         material["fate_material_id"] = int(material_id)
+        material.use_backface_culling = not bool(material_info["double_sided"])
 
         nodes = material.node_tree.nodes
         links = material.node_tree.links
@@ -191,22 +184,25 @@ def _build_sms_materials(mesh, filepath, mdl_data):
         links.new(bsdf_node.outputs["BSDF"], output_node.inputs["Surface"])
 
         diffuse_color = material_info.get("diffuse_color", (1.0, 1.0, 1.0))
-        bsdf_node.inputs["Base Color"].default_value = (
+        diffuse_rgba = (
             float(diffuse_color[0]),
             float(diffuse_color[1]),
             float(diffuse_color[2]),
             1.0,
         )
+        material.diffuse_color = diffuse_rgba
+        bsdf_node.inputs["Base Color"].default_value = diffuse_rgba
 
         texture_id = material_info.get("diffuse_map_id", -1)
         texture_name = mdl_data.texture_names.get(texture_id)
-        resolved_texture_path = _resolve_sms_texture_path(filepath, texture_name) if texture_name else None
-        image = _load_or_stub_sms_image(resolved_texture_path)
+        resolved_texture_path = _resolve_texture_path(filepath, texture_name) if texture_name else None
+        image = _load_or_stub_image(resolved_texture_path)
         if image is not None:
             texture_node = nodes.new("ShaderNodeTexImage")
             texture_node.location = (-320, 0)
             texture_node.image = image
-            links.new(texture_node.outputs["Color"], bsdf_node.inputs["Base Color"])
+            if image.source != 'GENERATED':
+                links.new(texture_node.outputs["Color"], bsdf_node.inputs["Base Color"])
 
         mesh.materials.append(material)
         material_slot_lookup[material_id] = len(mesh.materials) - 1
@@ -311,15 +307,10 @@ def _set_action_linear_interpolation(action, action_slot=None):
 
 
 def _read_sms_model(filepath):
-    with open(filepath, "rb") as f:
-        data = f.read()
-
-    reader = Reader(data)
-    sink = io.StringIO()
-    with redirect_stdout(sink), redirect_stderr(sink):
-        read_basic_info(reader)
-        read_material_section(reader)
-        read_mesh_section(reader)
+    reader = util.Reader(Path(filepath).read_bytes())
+    read_sms_mesh.read_basic_info(reader)
+    read_material.read_material_section(reader)
+    read_sms_mesh.read_mesh_section(reader)
 
     for bone in reader.mdl_data.bones:
         bone.name = bone.name.rstrip("\0")
@@ -431,7 +422,7 @@ def _apply_baked_mesh_clip(context, armature_object, clip, action_name, clip_fps
             marker = action.pose_markers.new(event.event_name)
             marker.frame = round(_clip_frame_to_scene_frame(context, event.frame, clip_fps))
 
-        _set_action_linear_interpolation(action, key_data.animation_data.action_slot)
+        _set_action_linear_interpolation(action, getattr(key_data.animation_data, "action_slot", None))
         created_actions.append(action)
 
     armature_object.animation_data_create()
@@ -444,7 +435,7 @@ def _apply_baked_mesh_clip(context, armature_object, clip, action_name, clip_fps
 def _build_sms_rest_armature(armature_ebones, bones, bone_order):
     for bone_index in bone_order:
         bone = bones[bone_index]
-        edit_bone = armature_ebones[bone.name]
+        edit_bone = armature_ebones[bone_index]
         world_matrix = bone.local_transform.copy()
         head = world_matrix.translation.copy()
 
@@ -602,7 +593,7 @@ def _apply_sma_clip(context, armature_object, clip, action_name, clip_fps, event
         marker = action.pose_markers.new(event.event_name)
         marker.frame = round(_clip_frame_to_scene_frame(context, event.frame, clip_fps))
 
-    _set_action_linear_interpolation(action, armature_object.animation_data.action_slot)
+    _set_action_linear_interpolation(action, getattr(armature_object.animation_data, "action_slot", None))
     _reset_pose_bones(armature_object)
     context.scene.frame_set(original_frame)
     context.view_layer.update()
@@ -646,14 +637,14 @@ def _import_animation_manifest(context, armature_object, manifest):
 
 
 class ExportMDL(Operator, ExportHelper):
-    """Import FATE model (.mdl)"""
+    """Export the active mesh as a FATE model (.mdl)"""
     bl_idname = "export_mdl.mdl_data"
     bl_label = "Export FATE MDL"
 
     filename_ext = ".mdl"
 
     filter_glob: StringProperty(
-        default="*.mdl",
+        default="*.mdl;*.MDL",
         options={'HIDDEN'},
         maxlen=255,  # Max internal buffer length, longer would be clamped.
     )
@@ -662,333 +653,189 @@ class ExportMDL(Operator, ExportHelper):
         return self.write_mdl_file(context, self.filepath)
         
     def write_mdl_file(self, context, filepath):
-        print("Saving MDL file.")
-        #first we make a bytes object of the file contents
-        writer = util.Writer(context)
-        
-        write_mesh.write_basic_info(writer)
-        write_material.write_material_section(writer)
-        write_mesh.write_mesh_section(writer)
-        
-        f = open(filepath, 'wb')
-        f.write(bytes(writer.txt_data))
-        f.close()
-        
+        try:
+            writer = util.Writer(context)
+            write_mesh.write_basic_info(writer)
+            write_material.write_material_section(writer)
+            write_mesh.write_mesh_section(writer)
+            Path(filepath).write_bytes(writer.txt_data)
+        except Exception as exc:
+            self.report({'ERROR'}, f"MDL export failed: {exc}")
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, f"Exported {Path(filepath).name}.")
         return {'FINISHED'}
 
 class Import_MDL(Operator, ImportHelper):
     """Import FATE model (.mdl)"""
     bl_idname = "import_mdl.mdl_data"
     bl_label = "Import FATE MDL"
+    bl_options = {'UNDO'}
 
     # ImportHelper mixin class uses this
     filename_ext = ".mdl"
 
     filter_glob: StringProperty(
-        default="*.mdl",
+        default="*.mdl;*.MDL",
         options={'HIDDEN'},
         maxlen=255,  # Max internal buffer length, longer would be clamped.
     )
 
     def execute(self, context):
-        return self.read_mdl_file(context, self.filepath)
-        
+        try:
+            self.read_mdl_file(context, self.filepath)
+        except Exception as exc:
+            self.report({'ERROR'}, f"MDL import failed: {exc}")
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, f"Imported {Path(self.filepath).name}.")
+        return {'FINISHED'}
+
     def read_mdl_file(self, context, filepath):
-        print("Loading MDL file.")
-        f = open(filepath, 'rb')
-        data = f.read()
-        f.close()
-        #load the data
-        
-        reader = util.Reader(data)
+        path = Path(filepath)
+        reader = util.Reader(path.read_bytes())
         read_mesh.read_basic_info(reader)
         read_material.read_material_section(reader)
         read_mesh.read_mesh_section(reader)
-        
-        mesh = bpy.data.meshes.new("Untitled FATE Object")
-        
-        bm = bmesh.new()
-        
-        print("VERTEX REFERENCES", len(reader.mdl_data.vertex_references))
-        vertices = {}
-        for i in range(len(reader.mdl_data.vertex_references)):
-            v = reader.mdl_data.vertex_references[i]
-            v_2 = reader.mdl_data.uv_references[i]
-            v_3 = reader.mdl_data.normal_references[i]
-            if v not in vertices:
-                vertices[v] = Vertex_Data()
-                vertices[v].pos = reader.mdl_data.vertices[v]
-            vertices[v].uv_pos.append(reader.mdl_data.uvs[v_2])
-            vertices[v].normals.append(mathutils.Vector(reader.mdl_data.normals[v_3]))
-            vertices[v].references.append(i)
-        
-        print("VERTEX COUNT", len(vertices))
-        for i in range(len(vertices)):
-            vert = bm.verts.new(vertices[i].pos)
-            vert.normal = vertices[i].normals[0]
-            vert.normal_update()
-        bm.verts.index_update()
-        bm.verts.ensure_lookup_table()
-        
-        for f in reader.mdl_data.triangles:
-            face_verts = []
-            for i in f:
-                if bm.verts[i] not in face_verts:
-                    face_verts.append(bm.verts[i])
-            print(face_verts)
-            if bm.faces.get(face_verts) == None and len(face_verts) == 3:
-                face = bm.faces.new(face_verts)
-                face.normal_update()
-        
-        uv_layer = bm.loops.layers.uv.verify()
-        for f in bm.faces:
-            for loop in f.loops:
-                loop_uv = loop[uv_layer]
-                current_vert = vertices[loop.vert.index]
-                loop_uv.uv = current_vert.uv_pos.pop(0)
-            #calculate the normal for the face from each vertex normal
-            #face_verts = {}
-            #for i, v in enumerate(f.verts):
-            #   face_verts[i] = v
-            
-        bm.normal_update()
-        bm.to_mesh(mesh)
-        mesh.update()
-        
-        bm.free()
-        # add the mesh as an object into the scene with this utility module
-        from bpy_extras import object_utils
-        object_utils.object_data_add(context, mesh)
-        
+        model = reader.mdl_data
+
+        faces = []
+        corner_references = []
+        material_ids = []
+        for face, corners, material_id in zip(model.triangles, model.triangle_references, model.triangle_material_ids):
+            if len(set(face)) == 3:
+                faces.append(face)
+                corner_references.extend(corners)
+                material_ids.append(material_id)
+
+        mesh = bpy.data.meshes.new(path.stem)
+        try:
+            mesh.from_pydata(model.vertices, [], faces)
+            slot_by_material_id = _build_model_materials(mesh, filepath, model)
+            for polygon, material_id in zip(mesh.polygons, material_ids):
+                polygon.material_index = slot_by_material_id.get(material_id, 0)
+
+            if corner_references:
+                uv_layer = mesh.uv_layers.new()
+                uv_layer.data.foreach_set("uv", [
+                    coordinate
+                    for corner in corner_references
+                    for coordinate in model.uvs[model.uv_references[corner]]
+                ])
+
+                normals = [model.normals[model.normal_references[corner]] for corner in corner_references]
+                if any(any(normal) for normal in normals):
+                    mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+                    if hasattr(mesh, "use_auto_smooth"):
+                        mesh.use_auto_smooth = True
+                    mesh.normals_split_custom_set(normals)
+
+            mesh.update()
+        except Exception:
+            bpy.data.meshes.remove(mesh)
+            raise
+
+        object_utils.object_data_add(context, mesh, name=path.stem)
         return {'FINISHED'}
         
 class Import_SMS(Operator, ImportHelper):
-    """Import FATE model (.sms)"""
+    """Import an experimental FATE skeletal model (.sms)"""
     bl_idname = "import_sms.sms_data"
     bl_label = "Import FATE SMS"
-
-    # ImportHelper mixin class uses this
+    bl_options = {'UNDO'}
     filename_ext = ".sms"
 
     filter_glob: StringProperty(
-        default="*.sms",
+        default="*.sms;*.SMS",
         options={'HIDDEN'},
-        maxlen=255,  # Max internal buffer length, longer would be clamped.
+        maxlen=255,
     )
 
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
     def execute(self, context):
-        result = self.read_sms_file(context, self.filepath)
-        if result == {'FINISHED'}:
-            self.report(
-                {'INFO'},
-                _with_build_tag(f"Imported {os.path.basename(self.filepath)}."),
-            )
-        return result
-        
+        try:
+            self.read_sms_file(context, self.filepath)
+        except Exception as exc:
+            self.report({'ERROR'}, f"SMS import failed: {exc}")
+            return {'CANCELLED'}
+
+        self.report({'INFO'}, f"Imported {Path(self.filepath).name}.")
+        return {'FINISHED'}
+
     def read_sms_file(self, context, filepath):
-        print("Loading SMS file.")
-        f = open(filepath, 'rb')
-        data = f.read()
-        f.close()
-        #load the data
-        
-        reader = util.Reader(data)
-        read_sms_mesh.read_basic_info(reader)
-        read_material.read_material_section(reader)
-        read_sms_mesh.read_mesh_section(reader)
-        
-        armature = bpy.data.armatures.new("Untitled FATE Armature")
-        object_utils.object_data_add(context, armature)
-        override = bpy.context.copy()
-        override["object"] = armature
-        if bpy.ops.object.mode_set.poll():
+        model = _read_sms_model(filepath)
+        bones = model.bones
+        bone_order = read_sms_mesh.get_bone_order(bones)
+        name = Path(filepath).stem
+        rest_matrices = [bone.local_transform.copy() for bone in bones]
+        for bone_index in bone_order:
+            bone = bones[bone_index]
+            if bone.parent >= 0:
+                parent = bones[bone.parent]
+                parent.children.append(bone_index)
+                bone.local_transform = parent.local_transform @ bone.local_transform
+
+        armature = bpy.data.armatures.new(f"{name} Armature")
+        armature_object = object_utils.object_data_add(context, armature)
+        if armature_object.mode != 'EDIT':
             bpy.ops.object.mode_set(mode='EDIT')
-        armature_ebones = bpy.context.object.data.edit_bones
-        #armature_bones = bpy.context.object.data.bones
-        
-        for i in range(len(reader.mdl_data.bones)):
-            v = reader.mdl_data.bones[i]
-            armature_ebones.new(name=v.name)
-            #armature_ebones[v.name].use_relative_parent = True
-            #armature_ebones[v.name].use_inherit_rotation = True
-            #bpy.context.object.data.edit_bones[v.name].use_local_location = True
-        #print(len(list(armature_ebones)))
-
-        #find the root bone
-        root_bone = None
-        for i in range(len(reader.mdl_data.bones)):
-            v = reader.mdl_data.bones[i]
-            if v.parent == -1:
-                root_bone = i
-            else:
-                parent = reader.mdl_data.bones[v.parent]
-                parent.children.append(i)
-        print(root_bone)
-        bones = reader.mdl_data.bones
-        rest_local_matrices = {bone.name: bone.local_transform.copy() for bone in bones}
-        bone_order = [root_bone]
-        while len(bone_order) < len(bones):
-            for i in range(len(bones)):
-                v = bones[i]
-                if i not in bone_order and v.parent in bone_order:
-                    bone_order.append(i)
-        print(bone_order)
-        #for i in bone_order:
-        #    v = bones[i]
-        #    parent_tfm = mathutils.Matrix.Identity(4)
-        #    if v.parent > -1:
-        #        parent_tfm = reader.mdl_data.bones[v.parent].local_transform
-        #        inverted_tfm = v.local_transform.inverted()
-        #        inverted_tfm.translation = v.pos
-        #        print("inverted_tfm", v.name)
-        #        print(inverted_tfm)
-        #        print("parent_tfm", v.name)
-        #        print(parent_tfm)
-        #        v.local_transform = parent_tfm @ inverted_tfm
-        #        #print("TRANSFORMS")
-        #        #print(i.transform)
-        #        #print(parent.transform)
-        #        #print(i.local_transform)
-        #    else:
-        #        #v.local_transform = mathutils.Matrix.Identity(4)
-        #        v.local_transform.translation = v.pos
-        #    print("FINAL TRANSFORM FOR", v.name)
-        #    print(v.local_transform)
-        #    v.local_pos = v.local_transform.to_translation()
-        
-        for i in bone_order:
-            v = bones[i]
-            if v.parent > -1:
-                parent = bones[v.parent]
-                parent_tfm = parent.local_transform.copy()
-                v.local_transform = (parent_tfm @ v.local_transform).copy()
-
-        _build_sms_rest_armature(armature_ebones, bones, bone_order)
-        for i in range(len(reader.mdl_data.bones)):
-            v = reader.mdl_data.bones[i]
-            a_bone = armature_ebones[v.name]
-            if v.parent > -1:
-                a_bone.parent = armature_ebones[reader.mdl_data.bones[v.parent].name]
-                a_bone.use_connect = False
-            else:
-                a_bone.parent = None
-        for i in bone_order:
-            v = bones[i]
-            print(v.name, armature_ebones[v.name].head)
-        #for i in bone_order:
-        #    v = bones[i]
-        #    a_bone = armature_ebones[v.name]
-        #    if a_bone.length < 0.001:
-        #        a_bone.tail = tfm_loc @ mathutils.Vector(v.pos.normalized())
-        #for i in bone_order:
-        #    v = bones[i]
-        #    a_bone = armature_ebones[v.name]
-        #    if len(a_bone.children) == 1:
-        #        a_bone.tail = a_bone.children[0].head
-        #    elif len(a_bone.children) > 1:
-        #        average_pos = mathutils.Vector((0.0,0.0,0.0))
-        #        for j in a_bone.children:
-        #            average_pos = average_pos + j.head
-        #        average_pos = average_pos / len(a_bone.children)
-        #        a_bone.tail = average_pos
-        #    else:
-        #        a_bone.length = 0.5
-        #for i in bone_order:
-        #    v = bones[i]
-        #    a_bone = armature_ebones[v.name]
-        #    if a_bone.length < 0.001:
-        #        a_bone.length = 0.1
-        print(len(list(armature_ebones)))
-        
-        if bpy.ops.object.mode_set.poll():
+        try:
+            edit_bones = [armature.edit_bones.new(bone.name) for bone in bones]
+            bone_names = [edit_bone.name for edit_bone in edit_bones]
+            _build_sms_rest_armature(edit_bones, bones, bone_order)
+            for edit_bone, bone in zip(edit_bones, bones):
+                if bone.parent >= 0:
+                    edit_bone.parent = edit_bones[bone.parent]
+        finally:
             bpy.ops.object.mode_set(mode='OBJECT')
-        armature_object = bpy.context.object
-        armature_object.data["fate_model_scale"] = float(reader.mdl_data.model_scale)
-        armature_object.data["fate_source_path"] = filepath
-        _store_rest_local_matrices(armature_object, rest_local_matrices)
-        
-        root_bone_data = None
-        if root_bone is not None and 0 <= root_bone < len(bones):
-            root_bone_data = bones[root_bone]
-        
-        
-        bm = bmesh.new()
-        mesh = bpy.data.meshes.new("Untitled FATE Object")
-        material_slot_lookup = _build_sms_materials(mesh, filepath, reader.mdl_data)
-        #print(reader.mdl_data.object_count)
-        #print(len(reader.mdl_data.vertices))
-        #print(len(reader.mdl_data.triangles))
-        for i in range(len(reader.mdl_data.vertices)):
-            #print("NEW VERTEX")
-            vertex_bones = reader.mdl_data.vertices[i].bones
-            vertex_position = mathutils.Vector((0,0,0))
-            for j in vertex_bones:
-                bone_weight = reader.mdl_data.vertices[i].bone_weights[j]
-                bone_name = reader.mdl_data.bones[j].name
-                #print(bone_name)
-                #bone_pos_local = reader.mdl_data.bones[j].local_pos
-                bone_tfm_local = reader.mdl_data.bones[j].local_transform
-                #print(bone_tfm_local)
-                bone_offset =  mathutils.Vector(reader.mdl_data.vertices[i].bone_offsets[j])
-                #print("WEIGHT " + str(bone_weight))
-                bone_offset = bone_tfm_local @ bone_offset
-                vertex_position_new = bone_offset
-                vertex_position_new = vertex_position_new * bone_weight
-                #print(vertex_position_new)
-                vertex_position = vertex_position + vertex_position_new
-            if len(vertex_bones) == 0:
-                if root_bone_data is not None:
-                    vertex_position = root_bone_data.local_transform.translation.copy()
-                else:
-                    vertex_position = mathutils.Vector((0,0,0))
-            vert = bm.verts.new( vertex_position )
-        bm.verts.index_update()
-        bm.verts.ensure_lookup_table()
-        
-        #print(reader.mdl_data.tag_user_data)
-        
-        for face_index, f in enumerate(reader.mdl_data.triangles):
-            if bm.faces.get((bm.verts[f[0]], bm.verts[f[1]], bm.verts[f[2]])) == None:
-                face = bm.faces.new((bm.verts[f[0]], bm.verts[f[1]], bm.verts[f[2]]))
-                material_id = 0
-                if face_index < len(reader.mdl_data.triangle_material_ids):
-                    material_id = reader.mdl_data.triangle_material_ids[face_index]
-                face.material_index = material_slot_lookup.get(material_id, 0)
-        
-        for i in range(len(reader.mdl_data.uvs)):
-            uv = reader.mdl_data.uvs[i]
-            reader.mdl_data.vertices[i].uv_pos.append(uv)
-        
-        uv_layer = bm.loops.layers.uv.verify()
-        for f in bm.faces:
-            for loop in f.loops:
-                loop_uv = loop[uv_layer]
-                current_vert = reader.mdl_data.vertices[loop.vert.index]
-                loop_uv.uv = current_vert.uv_pos[0]
-        
-        bm.to_mesh(mesh)
+
+        armature["fate_model_scale"] = float(model.model_scale)
+        armature["fate_source_path"] = os.fspath(filepath)
+        _store_rest_local_matrices(armature_object, dict(zip(bone_names, rest_matrices)))
+
+        root_position = bones[bone_order[0]].local_transform.translation if bone_order else (0.0, 0.0, 0.0)
+        positions = []
+        for vertex in model.vertices:
+            position = mathutils.Vector((0.0, 0.0, 0.0))
+            for index in vertex.bones:
+                offset = mathutils.Vector(vertex.bone_offsets[index])
+                position += (bones[index].local_transform @ offset) * vertex.bone_weights[index]
+            positions.append(position if vertex.bones else root_position)
+
+        mesh = bpy.data.meshes.new(name)
+        faces = []
+        material_ids = []
+        seen_faces = set()
+        for face, material_id in zip(model.triangles, model.triangle_material_ids):
+            face_vertices = frozenset(face)
+            if len(face_vertices) == 3 and face_vertices not in seen_faces:
+                seen_faces.add(face_vertices)
+                faces.append(face)
+                material_ids.append(material_id)
+        mesh.from_pydata(positions, [], faces)
+        slot_by_material_id = _build_model_materials(mesh, filepath, model)
+        for polygon, material_id in zip(mesh.polygons, material_ids):
+            polygon.material_index = slot_by_material_id.get(material_id, 0)
+        if mesh.loops:
+            uv_layer = mesh.uv_layers.new()
+            uv_layer.data.foreach_set("uv", [
+                coordinate for loop in mesh.loops for coordinate in model.uvs[loop.vertex_index]
+            ])
         mesh.update()
-        bm.free()
-        
-        object_utils.object_data_add(context, mesh)
-        bpy.context.object["fate_source_path"] = filepath
-        #override = bpy.context.copy()
-        override["object"] = mesh
-        v_groups = bpy.context.object.vertex_groups
-        
-        for bone in reader.mdl_data.bones:
-            if v_groups.get(bone.name) == None:
-                v_groups.new(name=bone.name)
-        for v in range(len(mesh.vertices)):
-            vertex_index = v
-            for bone_index in reader.mdl_data.vertices[vertex_index].bones:
-                bone_weight = reader.mdl_data.vertices[vertex_index].bone_weights[bone_index]
-                bone = reader.mdl_data.bones[bone_index]
-                v_groups[bone_index].add([vertex_index], bone_weight, "REPLACE")
-        arm_mod = bpy.data.objects[mesh.name].modifiers.new("Armature", "ARMATURE") #add armature modifier to the mesh
-        arm_mod.object = armature_object #set the modifier to use the newly created armature
-        #print(reader.mdl_data.object_count)
-        #print(reader.mdl_data.object_names)
+
+        mesh_object = object_utils.object_data_add(context, mesh)
+        if mesh_object.mode == 'EDIT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        mesh_object["fate_source_path"] = os.fspath(filepath)
+        vertex_groups = [mesh_object.vertex_groups.new(name=bone_name) for bone_name in bone_names]
+        for vertex_index, vertex in enumerate(model.vertices):
+            for bone_index in vertex.bones:
+                vertex_groups[bone_index].add([vertex_index], vertex.bone_weights[bone_index], "REPLACE")
+        modifier = mesh_object.modifiers.new("Armature", "ARMATURE")
+        modifier.object = armature_object
         return {'FINISHED'}
 
 
@@ -1177,35 +1024,31 @@ class Export_SMA(Operator, ExportHelper):
 
 
 class Export_SMS(Operator, ExportHelper):
-    """Import FATE model (.sms)"""
+    """Export the active rigged mesh as an experimental FATE skeletal model (.sms)"""
     bl_idname = "export_sms.sms_data"
     bl_label = "Export FATE SMS"
 
     filename_ext = ".sms"
 
     filter_glob: StringProperty(
-        default="*.sms",
+        default="*.sms;*.SMS",
         options={'HIDDEN'},
-        maxlen=255,  # Max internal buffer length, longer would be clamped.
+        maxlen=255,
     )
 
     def execute(self, context):
         return self.write_sms_file(context, self.filepath)
         
     def write_sms_file(self, context, filepath):
-        print("Saving SMS file.")
         try:
             writer = util.Writer(context)
-            
             write_sms_mesh.write_basic_info(writer)
             write_material.write_material_section(writer)
             write_sms_mesh.write_mesh_section(writer)
-            
-            f = open(filepath, 'wb')
-            f.write(bytes(writer.txt_data))
-            f.close()
+            Path(filepath).write_bytes(writer.txt_data)
         except Exception as exc:
             self.report({'ERROR'}, f"SMS export failed: {exc}")
             return {'CANCELLED'}
-        
+
+        self.report({'INFO'}, f"Exported {Path(filepath).name}.")
         return {'FINISHED'}

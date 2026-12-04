@@ -27,7 +27,7 @@ def read_material_section(rdr):
     
     # parse texture names
     for i in range(rdr.mdl_data.texture_count):
-        texture_path = rdr.read_str().upper()
+        texture_path = rdr.read_str()
         texture_id = rdr.read_num(SINT32)
         rdr.mdl_data.texture_names[texture_id] = texture_path
     # load each material
