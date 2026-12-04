@@ -1,5 +1,27 @@
-from .util import *
 import mathutils
+
+from .util import BYTE, FLOAT, SINT16, SINT32, UINT32, Bone_Data, Vertex_Data
+
+
+def get_bone_order(bones):
+    """Return skeleton indices with each parent preceding its children."""
+    children = [[] for bone in bones]
+    order = []
+    for bone_index, bone in enumerate(bones):
+        if bone.parent == -1:
+            order.append(bone_index)
+        elif 0 <= bone.parent < len(bones):
+            children[bone.parent].append(bone_index)
+        else:
+            raise ValueError(f"SMS bone {bone_index} has an invalid parent index ({bone.parent}).")
+
+    # Visit the children appended to the traversal as well as the original roots.
+    for bone_index in order:
+        order.extend(children[bone_index])
+    if len(order) != len(bones):
+        raise ValueError("The SMS skeleton contains a cycle.")
+    return order
+
 
 def read_basic_info(rdr):
     rdr.mdl_data.version = rdr.read_str()
@@ -11,10 +33,9 @@ def read_basic_info(rdr):
     rdr.mdl_data.texture_count = rdr.read_num(UINT32)
     
 def read_mesh_section(rdr):
-    rdr.show_logs = True
     for i in range(rdr.mdl_data.tag_count):
         rdr.mdl_data.tag_names.append(rdr.read_str())
-        if rdr.mdl_data.version == "V2.0\0":
+        if rdr.mdl_data.version.rstrip("\0") == "V2.0":
             has_user_data = rdr.read_num(SINT16)
             if has_user_data > 0:
                 rdr.mdl_data.tag_user_data.append(rdr.read_str())
@@ -22,21 +43,21 @@ def read_mesh_section(rdr):
         # read the mesh header
         mesh_name = rdr.read_block(68)
         rdr.mdl_data.object_names.append(mesh_name)
-        texture_count = rdr.read_num(UINT32)
+        rdr.read_num(UINT32)  # Mesh texture count
         vertex_count = rdr.read_num(UINT32)
         triangle_count = rdr.read_num(UINT32)
-        triangle_start = rdr.read_num(UINT32)
-        header_size = rdr.read_num(UINT32)
-        uv_start = rdr.read_num(UINT32)
-        vertices_start = rdr.read_num(UINT32)
-        mesh_size = rdr.read_num(UINT32)
+        rdr.read_num(UINT32)  # Triangle offset
+        rdr.read_num(UINT32)  # Header size
+        rdr.read_num(UINT32)  # UV offset
+        rdr.read_num(UINT32)  # Vertex offset
+        rdr.read_num(UINT32)  # Mesh size
         existing_verts = len(rdr.mdl_data.vertices)
         for j in range(triangle_count):
-            a = rdr.read_num(UINT32) + existing_verts
-            b = rdr.read_num(UINT32) + existing_verts
-            c = rdr.read_num(UINT32) + existing_verts
+            indices = tuple(rdr.read_num(UINT32) for _ in range(3))
             material = rdr.read_num(UINT32)
-            rdr.mdl_data.triangles.append((a,b,c))
+            if any(index >= vertex_count for index in indices):
+                raise ValueError(f"SMS mesh {i + 1} triangle {j + 1} references a missing vertex.")
+            rdr.mdl_data.triangles.append(tuple(index + existing_verts for index in indices))
             rdr.mdl_data.triangle_material_ids.append(material)
         for j in range(vertex_count):
             u = rdr.read_num(FLOAT)
@@ -45,28 +66,21 @@ def read_mesh_section(rdr):
         for j in range(vertex_count):
             current_vertex = Vertex_Data()
             bone_count = rdr.read_num(UINT32)
-            #print("BONE COUNT" + str(bone_count))
             for k in range(bone_count):
                 bone_index = rdr.read_num(UINT32)
-                print("BONE_INDEX:", bone_index)
-                #print(bone_index)
                 x = rdr.read_num(FLOAT) * rdr.mdl_data.model_scale
                 y = rdr.read_num(FLOAT) * rdr.mdl_data.model_scale
                 z = rdr.read_num(FLOAT) * rdr.mdl_data.model_scale
-                print("VERTEX_OFFSET:", (x,y,z))
-                au = rdr.read_num(BYTE)
-                av = rdr.read_num(BYTE)
+                rdr.read_num(BYTE)  # First packed normal component
+                rdr.read_num(BYTE)  # Second packed normal component
                 weight = rdr.read_num(FLOAT)
                 if weight > 0.0:
-                    #print(weight)
                     current_vertex.bones.append(bone_index)
                     current_vertex.bone_offsets[bone_index] = [x,y,z]
                     current_vertex.bone_weights[bone_index] = weight
             rdr.mdl_data.vertices.append(current_vertex)
-    #skeleton info
+    # Skeleton info
     bone_count = rdr.read_num(UINT32)
-    #print("BONE COUNT: " + str(bone_count))
-    rdr.show_logs = True
     for i in range(bone_count):
         bone = Bone_Data()
         bone.name = rdr.read_str()
@@ -89,18 +103,13 @@ def read_mesh_section(rdr):
         transform[2][1] = rdr.read_num(SINT16) / 32767.0
         transform[2][2] = rdr.read_num(SINT16) / 32767.0
         
-        #transform[3][0] = x
-        #transform[3][1] = y
-        #transform[3][2] = z
-        print("TRANSFORM:", transform)
         transform = transform.transposed()
         bone.pos = position
-        #bone.local_pos = position.copy()
         bone.transform = transform
-        bone.local_transform = transform.to_4x4()#.to_quaternion()
+        bone.local_transform = transform.to_4x4()
         bone.local_transform.translation = position
-        #print(test_matrix)
-        #print(test_pos_matrix)
         rdr.mdl_data.bones.append(bone)
-        
-    #print("VERTEX COUNT" + str(vertex_count))
+
+    for vertex_index, vertex in enumerate(rdr.mdl_data.vertices):
+        if any(bone_index >= bone_count for bone_index in vertex.bones):
+            raise ValueError(f"SMS vertex {vertex_index + 1} references a missing bone.")
